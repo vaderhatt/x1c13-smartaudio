@@ -1,0 +1,16 @@
+post_install() {
+    echo ":: To activate the PipeWire speaker filter for your user, run:"
+    echo "     x1audio setup"
+    echo ":: Or open 'X1C13 SmartAudio' from the KDE menu and click 'Enable Filter'."
+}
+
+post_upgrade() {
+    echo ":: Your user config at ~/.config/pipewire/pipewire.conf.d/X1C13_Audio.conf was preserved."
+    echo ":: To reset it to the new package defaults, run: x1audio setup"
+}
+
+post_remove() {
+    echo ":: To also remove your per-user PipeWire filter config, run:"
+    echo "     rm -f ~/.config/pipewire/pipewire.conf.d/X1C13_Audio.conf"
+    echo "     systemctl --user restart pipewire pipewire-pulse"
+}

@@ -68,6 +68,8 @@ sudo apt install lsp-plugins-lv2 calf-plugins lilv-utils python3-pyqt6
 
 ## Installation
 
+### From Source (Any Distro)
+
 ```bash
 git clone https://github.com/vaderhatt/x1c13-smartaudio.git
 cd x1c13-smartaudio
@@ -81,10 +83,24 @@ The installer:
 4. Installs `x1audio` and `x1audio-tray` into `~/.local/bin/`, plus the SVG icon, KDE desktop entry, and KDE autostart entry;
 5. Restarts PipeWire (preserving current speaker volume) and launches the tray applet.
 
+### Arch Linux (PKGBUILD / AUR)
+
+A ready-to-build Arch `PKGBUILD` lives in `packaging/aur/`:
+
+```bash
+cd packaging/aur
+makepkg -si
+x1audio setup
+```
+
+`x1audio setup` auto-detects your speaker sink, installs your per-user `~/.config/pipewire/pipewire.conf.d/X1C13_Audio.conf` (so **Save** in the tray never needs root and PipeWire never double-loads configs), and restarts PipeWire while preserving speaker volume.
+
 ### Uninstall
 
 ```bash
-./uninstall.sh
+./uninstall.sh         # source install
+# or, for package installs:
+x1audio remove && sudo pacman -R x1c13-smartaudio
 ```
 
 ## Usage
@@ -98,12 +114,16 @@ The installer:
 ### Terminal TUI & CLI (`x1audio`)
 ```bash
 x1audio                        # Open interactive curses TUI (↑/↓ select, ←/→ adjust, Space A/B, 1-5 presets, s save)
+x1audio setup                  # Auto-detect speaker sink, install user PipeWire config, and restart PipeWire
+x1audio remove                 # Remove user PipeWire config and restart PipeWire
 x1audio status                 # Print current live values
 x1audio toggle                 # Instant A/B bypass toggle
 x1audio preset chassis --save  # Switch preset live and persist to config
 x1audio set sub 10.5 air 7.0   # Adjust specific parameters live
 x1audio save                   # Persist current live state to X1C13_Audio.conf
 ```
+
+`x1audio-tray` automatically selects English or Russian UI based on your system locale (`--lang en` or `--lang ru` overrides it).
 
 ### Built-in Presets
 
