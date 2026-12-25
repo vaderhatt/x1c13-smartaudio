@@ -1,0 +1,19 @@
+pkgbase = x1c13-smartaudio
+	pkgdesc = Custom PipeWire speaker DSP, live CLI/TUI, and KDE Plasma 6 tray for ThinkPad X1 Carbon Gen 13
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/vaderhatt/x1c13-smartaudio
+	install = x1c13-smartaudio.install
+	arch = any
+	license = MIT
+	depends = pipewire
+	depends = wireplumber
+	depends = lsp-plugins-lv2
+	depends = calf
+	depends = python
+	optdepends = python-pyqt6: KDE Plasma system tray and live GUI settings window
+	optdepends = lilv-tools: LV2 plugin validation
+	source = x1c13-smartaudio-0.1.0.tar.gz::https://github.com/vaderhatt/x1c13-smartaudio/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = 1f38455d19bc3de63a6dbac2379a4807284ad0ab36e671e356f2c207bf628568
+
+pkgname = x1c13-smartaudio
