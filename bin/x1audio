@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""x1audio — Live SmartAmp + Dolby-style DSP controller for ThinkPad X1 Carbon Gen 13.
+
+Controls the PipeWire filter-chain `effect_input.X1C13_Audio` in real time via `pw-cli`
+(zero audio interruption, instant A/B bypass) and saves changes directly into
+~/.config/pipewire/pipewire.conf.d/X1C13_Audio.conf.
+"""
+
+from __future__ import annotations
+
+import curses
+import json
+import math
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+NODE_NAME = "effect_input.X1C13_Audio"
+CONF_PATH = Path.home() / ".config/pipewire/pipewire.conf.d/X1C13_Audio.conf"
+
+
+def db_to_lin(db: float) -> float:
+    return 10.0 ** (db / 20.0)
+
+
+def lin_to_db(lin: float) -> float:
+    return 20.0 * math.log10(max(lin, 1e-6))
+
+
+# (key, label, unit, min, max, step, kind, mapping)
+CONTROLS = [
+    ("sub",      "Sub / Chassis (135 Hz)", "dB", -6.0, 16.0, 0.5, "peq_gain", ("gl_1", "gr_1")),
+    ("bass",     "Bass Punch (210 Hz)",    "dB", -6.0, 12.0, 0.5, "peq_gain", ("gl_2", "gr_2")),
+    ("subharm",  "SmartBass Harmonics",    "dB",  0.0, 12.0, 0.5, "calf_amt", ("bass:amount",)),
+    ("mud",      "Cavity Cut (480 Hz)",    "dB", -8.0,  4.0, 0.5, "peq_gain", ("gl_3", "gr_3")),
+    ("mids",     "Mids (1.6 kHz)",         "dB", -8.0,  6.0, 0.5, "peq_gain", ("gl_4", "gr_4")),
+    ("presence", "Presence (4.2 kHz)",     "dB", -6.0,  8.0, 0.5, "peq_gain", ("gl_5", "gr_5")),
+    ("air",      "Air Shelf (7.5 kHz+)",   "dB", -6.0, 14.0, 0.5, "peq_gain", ("gl_6", "gr_6")),
+    ("sparkle",  "Air Sparkle (Exciter)",  "dB",  0.0, 10.0, 0.5, "calf_amt", ("exciter:amount",)),
+    ("width",    "Stereo Width",           "%",   0.0, 60.0, 5.0, "width",    ("stereo:stereo_base",)),
+    ("loudness", "Preamp / Headroom",      "dB",-12.0,  6.0, 0.5, "mbc_out",  ("mbc:g_out",)),
+    ("hpf",      "Sub-Sonic HPF Cutoff",   "Hz", 50.0,110.0, 2.0, "peq_freq", ("fl_0", "fr_0")),
+]
+
+PRESETS = {
+    "music": {
+        "sub": 9.0, "bass": 3.0, "subharm": 4.0, "mud": -2.5, "mids": -1.5,
+        "presence": 3.0, "air": 6.0, "sparkle": 6.0, "width": 10.0, "loudness": -3.0, "hpf": 65.0,
+    },
+    "chassis": {
+        "sub": 13.0, "bass": 4.0, "subharm": 5.5, "mud": -3.0, "mids": -2.0,
+        "presence": 2.5, "air": 7.0, "sparkle": 3.0, "width": 30.0, "loudness": -4.5, "hpf": 58.0,
+    },
+    "movie": {
+        "sub": 10.5, "bass": 3.5, "subharm": 5.0, "mud": -2.0, "mids": 0.0,
+        "presence": 3.5, "air": 6.0, "sparkle": 3.0, "width": 45.0, "loudness": -3.5, "hpf": 62.0,
+    },
+    "voice": {
+        "sub": 2.0, "bass": 1.0, "subharm": 0.0, "mud": -3.5, "mids": 1.5,
+        "presence": 4.0, "air": 3.0, "sparkle": 1.0, "width": 10.0, "loudness": -1.0, "hpf": 90.0,
+    },
+    "flat": {
+        "sub": 0.0, "bass": 0.0, "subharm": 0.0, "mud": 0.0, "mids": 0.0,
+        "presence": 0.0, "air": 0.0, "sparkle": 0.0, "width": 0.0, "loudness": 0.0, "hpf": 80.0,
+    },
+}
+
+
+def find_node_and_params() -> tuple[int, dict[str, float]]:
+    out = subprocess.check_output(["pw-dump"], text=True)
+    for obj in json.loads(out):
+        props = obj.get("info", {}).get("props", {})
+        if props.get("node.name") == NODE_NAME:
+            params: dict[str, float] = {}
+            for block in obj.get("info", {}).get("params", {}).get("Props", []):
+                vals = block.get("params", [])
+                for i in range(0, len(vals) - 1, 2):
+                    if isinstance(vals[i], str) and isinstance(vals[i + 1], (int, float)):
+                        params[vals[i]] = float(vals[i + 1])
+            return int(obj["id"]), params
+    raise RuntimeError(f"PipeWire node '{NODE_NAME}' not found. Is X1C13_Audio.conf loaded?")
+
+
+def read_state() -> tuple[int, dict[str, float], bool]:
+    nid, p = find_node_and_params()
+    state: dict[str, float] = {}
+    for key, _, _, mn, mx, _, kind, ports in CONTROLS:
+        if kind == "peq_gain":
+            v = lin_to_db(p.get(f"eq:{ports[0]}", 1.0))
+        elif kind == "peq_freq":
+            v = p.get(f"eq:{ports[0]}", 68.0)
+        elif kind == "calf_amt":
+            lin = p.get(ports[0], 0.0)
+            v = 0.0 if lin <= 0.01 else max(0.0, lin_to_db(lin))
+        elif kind == "width":
+            v = p.get(ports[0], 0.0) * 100.0
+        elif kind == "mbc_out":
+            v = lin_to_db(p.get(ports[0], 1.0))
+        else:
+            v = 0.0
+        state[key] = round(max(mn, min(mx, v)), 2)
+    bypassed = (p.get("eq:enabled", 1.0) < 0.5)
+    return nid, state, bypassed
+
+
+def state_to_pw_pairs(state: dict[str, float], bypassed: bool) -> list[tuple[str, float]]:
+    pairs: list[tuple[str, float]] = [
+        ("eq:enabled", 0.0 if bypassed else 1.0),
+        ("bass:bypass", 1.0 if bypassed else 0.0),
+        ("exciter:bypass", 1.0 if bypassed else 0.0),
+        ("mbc:enabled", 0.0 if bypassed else 1.0),
+        ("stereo:bypass", 1.0 if bypassed else 0.0),
+        ("limiter:enabled", 0.0 if bypassed else 1.0),
+    ]
+    for key, _, _, mn, mx, _, kind, ports in CONTROLS:
+        val = max(mn, min(mx, state[key]))
+        if kind == "peq_gain":
+            lin = db_to_lin(val)
+            for pt in ports:
+                pairs.append((f"eq:{pt}", lin))
+        elif kind == "peq_freq":
+            for pt in ports:
+                pairs.append((f"eq:{pt}", val))
+        elif kind == "calf_amt":
+            lin = 0.0 if val <= 0.05 else db_to_lin(val)
+            pairs.append((ports[0], lin))
+        elif kind == "width":
+            pairs.append((ports[0], val / 100.0))
+            pairs.append(("stereo:slev", 1.0 + (val / 100.0) * 0.45))
+        elif kind == "mbc_out":
+            pairs.append((ports[0], db_to_lin(val)))
+    return pairs
+
+
+def apply_live(nid: int, state: dict[str, float], bypassed: bool) -> None:
+    pairs = state_to_pw_pairs(state, bypassed)
+    tokens = " ".join(f'"{k}" {v:.6f}' for k, v in pairs)
+    cmd = ["pw-cli", "s", str(nid), "Props", f"{{ params = [ {tokens} ] }}"]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def save_to_conf(state: dict[str, float]) -> None:
+    text = CONF_PATH.read_text(encoding="utf-8")
+
+    def replace_in_node(src: str, node: str, key: str, value: float) -> str:
+        # Match inside the block starting at `name = "<node>"` up to the next `name = "`
+        pat = re.compile(
+            rf'(name\s*=\s*"{re.escape(node)}".*?)(\b{re.escape(key)}\s*=\s*[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)',
+            re.DOTALL,
+        )
+        m = pat.search(src)
+        if not m:
+            return src
+        # Ensure we didn't cross into another node
+        if 'name = "' in m.group(1)[len(f'name = "{node}"'):]:
+            return src
+        return src[: m.start(2)] + f"{key} = {value:.6g}" + src[m.end(2) :]
+
+    for k, v in state_to_pw_pairs(state, bypassed=False):
+        node, param = k.split(":", 1)
+        text = replace_in_node(text, node, param, v)
+
+    CONF_PATH.write_text(text, encoding="utf-8")
+
+
+def run_tui() -> None:
+    nid, state, bypassed = read_state()
+
+    def main(stdscr: curses.window) -> None:
+        nonlocal state, bypassed
+        curses.curs_set(0)
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_GREEN, -1)
+        curses.init_pair(3, curses.COLOR_RED, -1)
+        curses.init_pair(4, curses.COLOR_YELLOW, -1)
+
+        sel = 0
+        msg = "Live PipeWire DSP — изменения слышны мгновенно"
+
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            title = " X1 Carbon Gen 13 — SmartAudio Live Console "
+            stdscr.addstr(0, 1, title[: w - 2], curses.A_BOLD | curses.color_pair(1))
+
+            status = "BYPASS (OFF — чистый звук)" if bypassed else "ACTIVE (ON — SmartAudio)"
+            scolor = curses.color_pair(3) if bypassed else curses.color_pair(2)
+            stdscr.addstr(1, 2, f"Status: {status}", curses.A_BOLD | scolor)
+
+            bar_w = max(12, min(32, w - 42))
+            for idx, (key, label, unit, mn, mx, step, _, _) in enumerate(CONTROLS):
+                y = 3 + idx
+                if y >= h - 4:
+                    break
+                val = state[key]
+                frac = (val - mn) / (mx - mn)
+                filled = int(round(frac * bar_w))
+                bar = "█" * filled + "░" * (bar_w - filled)
+                prefix = "▶ " if idx == sel else "  "
+                attr = curses.A_REVERSE if idx == sel else curses.A_NORMAL
+                sign = "+" if unit == "dB" and val > 0 else ""
+                line = f"{prefix}{label:<23} [{bar}] {sign}{val:5.1f} {unit}"
+                stdscr.addstr(y, 1, line[: w - 2], attr)
+
+            help1 = "↑/↓ выбрать | ←/→ крутить | Space: A/B Bypass | s: сохранить | q: выход"
+            help2 = "Пресеты: [1] Music  [2] Chassis+  [3] Movie  [4] Voice  [5] Flat"
+            if h >= 18:
+                stdscr.addstr(h - 3, 2, help1[: w - 3], curses.color_pair(4))
+                stdscr.addstr(h - 2, 2, help2[: w - 3], curses.color_pair(1))
+                stdscr.addstr(h - 1, 2, msg[: w - 3])
+            stdscr.refresh()
+
+            ch = stdscr.getch()
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            elif ch in (curses.KEY_UP, ord("k")):
+                sel = (sel - 1) % len(CONTROLS)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = (sel + 1) % len(CONTROLS)
+            elif ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                key, _, _, mn, mx, step, _, _ = CONTROLS[sel]
+                delta = -step if ch in (curses.KEY_LEFT, ord("h")) else step
+                state[key] = round(max(mn, min(mx, state[key] + delta)), 2)
+                bypassed = False
+                apply_live(nid, state, bypassed)
+                msg = f"{key} = {state[key]}"
+            elif ch in (ord(" "), ord("b"), ord("B")):
+                bypassed = not bypassed
+                apply_live(nid, state, bypassed)
+                msg = "A/B: " + ("BYPASS (оригинал)" if bypassed else "SmartAudio ON")
+            elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
+                pname = ["music", "chassis", "movie", "voice", "flat"][ch - ord("1")]
+                state = dict(PRESETS[pname])
+                bypassed = False
+                apply_live(nid, state, bypassed)
+                msg = f"Пресет '{pname}' применён на лету (нажми s, чтобы сохранить)"
+            elif ch in (ord("s"), ord("S")):
+                save_to_conf(state)
+                msg = f"Сохранено в {CONF_PATH}"
+
+    curses.wrapper(main)
+
+
+def main_cli(argv: list[str]) -> int:
+    if not argv:
+        run_tui()
+        return 0
+
+    cmd = argv[0].lower()
+    nid, state, bypassed = read_state()
+
+    if cmd == "status":
+        print("Status:", "BYPASS" if bypassed else "ACTIVE")
+        for key, label, unit, *_ in CONTROLS:
+            print(f"  {key:<10} ({label:<23}): {state[key]:+.1f} {unit}" if unit == "dB" else f"  {key:<10} ({label:<23}): {state[key]:.1f} {unit}")
+        return 0
+
+    if cmd in ("toggle", "bypass", "on", "off"):
+        if cmd == "toggle":
+            bypassed = not bypassed
+        elif cmd in ("bypass", "off"):
+            bypassed = True
+        else:
+            bypassed = False
+        apply_live(nid, state, bypassed)
+        print("SmartAudio:", "BYPASS (OFF)" if bypassed else "ACTIVE (ON)")
+        return 0
+
+    if cmd == "preset":
+        if len(argv) < 2 or argv[1] not in PRESETS:
+            print("Available presets:", ", ".join(PRESETS.keys()))
+            return 1
+        state = dict(PRESETS[argv[1]])
+        bypassed = False
+        apply_live(nid, state, bypassed)
+        if "--save" in argv:
+            save_to_conf(state)
+        print(f"Applied preset '{argv[1]}'")
+        return 0
+
+    if cmd == "set":
+        valid = {c[0]: c for c in CONTROLS}
+        args = [a for a in argv[1:] if a != "--save"]
+        if len(args) < 2 or len(args) % 2 != 0:
+            print("Usage: x1audio set <key> <value> [...] [--save]")
+            print("Keys:", ", ".join(valid.keys()))
+            return 1
+        for i in range(0, len(args), 2):
+            k, raw_v = args[i], args[i + 1]
+            if k not in valid:
+                print(f"Unknown key '{k}'. Keys: {', '.join(valid.keys())}")
+                return 1
+            _, _, _, mn, mx, *_ = valid[k]
+            state[k] = round(max(mn, min(mx, float(raw_v))), 2)
+        bypassed = False
+        apply_live(nid, state, bypassed)
+        if "--save" in argv:
+            save_to_conf(state)
+        print("Updated live:", ", ".join(f"{args[i]}={state[args[i]]}" for i in range(0, len(args), 2)))
+        return 0
+
+    if cmd == "save":
+        save_to_conf(state)
+        print(f"Saved current live settings to {CONF_PATH}")
+        return 0
+
+    print("Usage: x1audio [status | toggle | on | off | preset <name> [--save] | set <key> <val> [--save] | save]")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main_cli(sys.argv[1:]))

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""x1audio-tray — Native KDE Plasma 6 (PyQt6) System Tray & Live DSP Console
+for ThinkPad X1 Carbon Gen 13 SmartAudio.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import signal
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSlider,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+# Load shared DSP backend from ~/.local/bin/x1audio
+_X1AUDIO_PATH = Path.home() / ".local/bin/x1audio"
+_loader = importlib.machinery.SourceFileLoader("x1audio_core", str(_X1AUDIO_PATH))
+_spec = importlib.util.spec_from_loader("x1audio_core", _loader)
+assert _spec is not None
+core = importlib.util.module_from_spec(_spec)
+_loader.exec_module(core)
+
+SOCKET_NAME = "x1audio-tray-single-instance"
+
+GROUPS = [
+    ("Бас и резонанс корпуса", ["sub", "bass", "subharm", "hpf"]),
+    ("Тональный баланс и воздух", ["mud", "mids", "presence", "air", "sparkle"]),
+    ("Объём и громкость", ["width", "loudness"]),
+]
+
+PRESET_LABELS = [
+    ("music", "Music"),
+    ("chassis", "Chassis+"),
+    ("movie", "Movie"),
+    ("voice", "Voice"),
+    ("flat", "Flat"),
+]
+
+
+def make_tray_icon(active: bool) -> QIcon:
+    """Render a crisp HiDPI equalizer icon for the KDE Plasma tray."""
+    size = 64
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    # Rounded dark badge
+    bg = QColor("#16202e") if active else QColor("#2a2d32")
+    border = QColor("#38bdf8") if active else QColor("#64748b")
+    p.setBrush(bg)
+    p.setPen(QPen(border, 2.5))
+    p.drawRoundedRect(4, 4, size - 8, size - 8, 14, 14)
+
+    # Equalizer bars
+    bar_color = QColor("#38bdf8") if active else QColor("#64748b")
+    p.setBrush(bar_color)
+    p.setPen(Qt.PenStyle.NoPen)
+    bars = [(14, 30, 18), (24, 18, 30), (34, 24, 24), (44, 14, 34)]
+    for x, y, h in bars:
+        p.drawRoundedRect(x, y, 6, h, 3, 3)
+
+    if not active:
+        # Clean diagonal slash for BYPASS
+        slash = QPen(QColor("#f87171"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(slash)
+        p.drawLine(14, 50, 50, 14)
+
+    p.end()
+    return QIcon(pm)
+
+
+class SmartAudioWindow(QWidget):
+    def __init__(self, app_ctrl: "TrayController") -> None:
+        super().__init__()
+        self.ctrl = app_ctrl
+        self._updating_ui = False
+        self.sliders: dict[str, tuple[QSlider, QLabel, float, str]] = {}
+
+        self.setWindowTitle("X1C13 SmartAudio")
+        self.setWindowIcon(make_tray_icon(True))
+        self.setMinimumWidth(470)
+        self.setMaximumWidth(560)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+        root.setContentsMargins(14, 14, 14, 14)
+
+        # Header + big A/B bypass toggle
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        title = QLabel("X1C13 SmartAudio")
+        title.setStyleSheet("font-size: 15pt; font-weight: 700;")
+        subtitle = QLabel("ThinkPad X1 Carbon Gen 13 • Live PipeWire DSP")
+        subtitle.setStyleSheet("color: palette(placeholder-text); font-size: 9pt;")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header.addLayout(title_box, 1)
+
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setMinimumHeight(34)
+        self.toggle_btn.setMinimumWidth(155)
+        self.toggle_btn.clicked.connect(self._on_toggle_clicked)
+        header.addWidget(self.toggle_btn)
+        root.addLayout(header)
+
+        # Presets row
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(6)
+        lbl_p = QLabel("Пресет:")
+        lbl_p.setStyleSheet("font-weight: 600;")
+        presets_row.addWidget(lbl_p)
+        for pkey, plabel in PRESET_LABELS:
+            btn = QPushButton(plabel)
+            btn.setMinimumHeight(28)
+            btn.clicked.connect(lambda _checked=False, k=pkey: self.ctrl.apply_preset(k))
+            presets_row.addWidget(btn)
+        root.addLayout(presets_row)
+
+        # Control groups
+        ctrl_map = {c[0]: c for c in core.CONTROLS}
+        for group_title, keys in GROUPS:
+            box = QGroupBox(group_title)
+            grid = QGridLayout(box)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(6)
+            for row, key in enumerate(keys):
+                _, label, unit, mn, mx, step, *_ = ctrl_map[key]
+                name_lbl = QLabel(label)
+                name_lbl.setMinimumWidth(165)
+
+                slider = QSlider(Qt.Orientation.Horizontal)
+                slider.setMinimum(int(round(mn / step)))
+                slider.setMaximum(int(round(mx / step)))
+                slider.setSingleStep(1)
+                slider.setPageStep(2)
+                slider.valueChanged.connect(
+                    lambda raw, k=key, st=step: self._on_slider_changed(k, raw * st)
+                )
+
+                val_lbl = QLabel()
+                val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                val_lbl.setMinimumWidth(68)
+                val_lbl.setStyleSheet("font-family: monospace; font-weight: 600;")
+
+                grid.addWidget(name_lbl, row, 0)
+                grid.addWidget(slider, row, 1)
+                grid.addWidget(val_lbl, row, 2)
+                self.sliders[key] = (slider, val_lbl, step, unit)
+            root.addWidget(box)
+
+        # Separator
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        root.addWidget(line)
+
+        # Footer
+        footer = QHBoxLayout()
+        self.status_lbl = QLabel("Готово")
+        self.status_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 9pt;")
+        footer.addWidget(self.status_lbl, 1)
+
+        save_btn = QPushButton("Сохранить")
+        save_btn.setToolTip("Сохранить настройки в X1C13_Audio.conf (переживут перезагрузку)")
+        save_btn.setMinimumHeight(30)
+        save_btn.clicked.connect(self.ctrl.save)
+        footer.addWidget(save_btn)
+
+        hide_btn = QPushButton("Скрыть")
+        hide_btn.setMinimumHeight(30)
+        hide_btn.clicked.connect(self.hide)
+        footer.addWidget(hide_btn)
+        root.addLayout(footer)
+
+    def _format_val(self, val: float, unit: str) -> str:
+        if unit == "dB":
+            return f"{val:+.1f} dB"
+        if unit == "%":
+            return f"{val:.0f} %"
+        return f"{val:.0f} {unit}"
+
+    def sync_from_state(self, state: dict[str, float], bypassed: bool, status: str | None = None) -> None:
+        self._updating_ui = True
+        try:
+            for key, (slider, val_lbl, step, unit) in self.sliders.items():
+                val = state[key]
+                slider.setValue(int(round(val / step)))
+                val_lbl.setText(self._format_val(val, unit))
+
+            self.toggle_btn.setChecked(not bypassed)
+            if bypassed:
+                self.toggle_btn.setText("○ ВЫКЛ (Bypass)")
+                self.toggle_btn.setStyleSheet(
+                    "QPushButton { background-color: #7f1d1d; color: #fecaca; "
+                    "border-radius: 6px; font-weight: 700; padding: 4px 10px; }"
+                )
+            else:
+                self.toggle_btn.setText("● ВКЛ (SmartAudio)")
+                self.toggle_btn.setStyleSheet(
+                    "QPushButton { background-color: #0369a1; color: #e0f2fe; "
+                    "border-radius: 6px; font-weight: 700; padding: 4px 10px; }"
+                )
+            self.setWindowIcon(make_tray_icon(not bypassed))
+            if status:
+                self.status_lbl.setText(status)
+        finally:
+            self._updating_ui = False
+
+    def _on_slider_changed(self, key: str, val: float) -> None:
+        if self._updating_ui:
+            return
+        _, val_lbl, _, unit = self.sliders[key]
+        val_lbl.setText(self._format_val(val, unit))
+        self.ctrl.update_param(key, round(val, 2))
+
+    def _on_toggle_clicked(self) -> None:
+        if self._updating_ui:
+            return
+        self.ctrl.set_bypass(not self.toggle_btn.isChecked())
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        # Minimize to KDE tray instead of quitting
+        event.ignore()
+        self.hide()
+
+
+class TrayController:
+    def __init__(self, app: QApplication) -> None:
+        self.app = app
+        self.nid: int | None = None
+        self.state: dict[str, float] = dict(core.PRESETS["music"])
+        self.bypassed: bool = False
+
+        self.win = SmartAudioWindow(self)
+        self.tray = QSystemTrayIcon(make_tray_icon(True), app)
+        self.tray.setToolTip("X1C13 SmartAudio")
+
+        # Debounce timer for ultra-smooth slider drags
+        self._apply_timer = QTimer()
+        self._apply_timer.setSingleShot(True)
+        self._apply_timer.setInterval(25)
+        self._apply_timer.timeout.connect(self._flush_live)
+
+        # Build KDE tray context menu
+        menu = QMenu()
+        self.act_open = QAction("Открыть настройки", menu)
+        f = self.act_open.font()
+        f.setBold(True)
+        self.act_open.setFont(f)
+        self.act_open.triggered.connect(self.show_window)
+        menu.addAction(self.act_open)
+
+        self.act_toggle = QAction("SmartAudio активен (A/B)", menu)
+        self.act_toggle.setCheckable(True)
+        self.act_toggle.triggered.connect(lambda checked: self.set_bypass(not checked))
+        menu.addAction(self.act_toggle)
+
+        menu.addSeparator()
+        preset_menu = menu.addMenu("Пресеты")
+        for pkey, plabel in PRESET_LABELS:
+            act = QAction(plabel, preset_menu)
+            act.triggered.connect(lambda _c=False, k=pkey: self.apply_preset(k))
+            preset_menu.addAction(act)
+
+        act_save = QAction("Сохранить в конфиг", menu)
+        act_save.triggered.connect(self.save)
+        menu.addAction(act_save)
+
+        menu.addSeparator()
+        act_quit = QAction("Выход", menu)
+        act_quit.triggered.connect(self.app.quit)
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+
+        # Single-instance listener
+        QLocalServer.removeServer(SOCKET_NAME)
+        self.server = QLocalServer()
+        self.server.listen(SOCKET_NAME)
+        self.server.newConnection.connect(self._on_second_instance)
+
+        self.refresh_from_pipewire()
+        self.tray.show()
+
+    def _on_second_instance(self) -> None:
+        sock = self.server.nextPendingConnection()
+        if sock:
+            sock.waitForReadyRead(200)
+            sock.close()
+        self.show_window()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.win.isVisible():
+                self.win.hide()
+            else:
+                self.show_window()
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            self.set_bypass(not self.bypassed)
+
+    def show_window(self) -> None:
+        self.refresh_from_pipewire()
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
+
+    def refresh_from_pipewire(self) -> bool:
+        try:
+            self.nid, self.state, self.bypassed = core.read_state()
+            self._sync_indicators("Подключено к PipeWire")
+            return True
+        except Exception as exc:
+            self.nid = None
+            self.win.sync_from_state(self.state, True, f"PipeWire недоступен: {exc}")
+            self.tray.setIcon(make_tray_icon(False))
+            self.tray.setToolTip("X1C13 SmartAudio — фильтр не найден")
+            return False
+
+    def _sync_indicators(self, status: str | None = None) -> None:
+        active = not self.bypassed
+        self.tray.setIcon(make_tray_icon(active))
+        self.tray.setToolTip(
+            "X1C13 SmartAudio — ВКЛ (ЛКМ: настройки, СКМ: A/B)"
+            if active
+            else "X1C13 SmartAudio — ВЫКЛ / Bypass (ЛКМ: настройки, СКМ: A/B)"
+        )
+        self.act_toggle.setChecked(active)
+        self.win.sync_from_state(self.state, self.bypassed, status)
+
+    def _flush_live(self) -> None:
+        try:
+            if self.nid is None:
+                self.nid, _, _ = core.read_state()
+            core.apply_live(self.nid, self.state, self.bypassed)
+        except Exception:
+            # PipeWire might have restarted and assigned a new node ID — re-resolve once
+            try:
+                self.nid, _, _ = core.read_state()
+                core.apply_live(self.nid, self.state, self.bypassed)
+            except Exception as exc:
+                self.win.status_lbl.setText(f"Ошибка PipeWire: {exc}")
+                return
+        self._sync_indicators("Применено на лету (нажми «Сохранить» для автозагрузки)")
+
+    def update_param(self, key: str, val: float) -> None:
+        self.state[key] = val
+        self.bypassed = False
+        self._apply_timer.start()
+
+    def set_bypass(self, bypassed: bool) -> None:
+        self.bypassed = bypassed
+        self._flush_live()
+        self._sync_indicators(
+            "Режим A/B: ВЫКЛ (оригинал)" if bypassed else "Режим A/B: SmartAudio ВКЛ"
+        )
+
+    def apply_preset(self, name: str) -> None:
+        self.state = dict(core.PRESETS[name])
+        self.bypassed = False
+        self._flush_live()
+        self._sync_indicators(f"Пресет «{name}» применён на лету")
+
+    def save(self) -> None:
+        try:
+            core.save_to_conf(self.state)
+            self.win.status_lbl.setText(f"Сохранено в {core.CONF_PATH.name}")
+        except Exception as exc:
+            self.win.status_lbl.setText(f"Ошибка сохранения: {exc}")
+
+
+def main() -> int:
+    # If already running, signal existing instance to open its window
+    probe = QLocalSocket()
+    probe.connectToServer(SOCKET_NAME)
+    if probe.waitForConnected(150):
+        probe.write(b"show")
+        probe.flush()
+        probe.waitForBytesWritten(150)
+        probe.close()
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("X1C13 SmartAudio")
+    app.setDesktopFileName("x1audio-tray")
+    app.setQuitOnLastWindowClosed(False)
+
+    # Allow clean Ctrl+C shutdown when started from terminal
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+
+    ctrl = TrayController(app)
+    if "--show" in sys.argv:
+        ctrl.show_window()
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

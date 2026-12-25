@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+
+# Backups / temporary files
+*.bak
+*.pre*
+*.orig
+*.tmp
+*.swp
+*~
+.DS_Store
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
