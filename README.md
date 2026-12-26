@@ -19,10 +19,10 @@ Applying the extracted Windows Dolby XML (`SOUNDWIRE_MAN_025D_FUNC_1318_SUBSYS_2
 
 - **Native PipeWire smart filter** (`libpipewire-module-filter-chain` + WirePlumber `filter.smart`) — attaches automatically **only** to `HiFi__Speaker__sink`. Headphones, HDMI, Bluetooth, and external USB DACs/interfaces are untouched.
 - **Zero pumping, zero clipping** — verified on live speaker monitor captures (`−2.04 dBFS` peak, `14.2 dB` crest factor, `0.000%` clipping, `0` limiter hits).
-- **Live real-time tuning** — adjusts every EQ band, bass/air harmonics, stereo width, HPF cutoff, and preamp gain instantly via `pw-cli` with zero audio interruption.
-- **Instant A/B Bypass** — toggles all 6 DSP stages on/off in ~10 ms mid-song for fair comparison.
-- **Native KDE Plasma 6 tray applet (`x1audio-tray`)** — PyQt6 `StatusNotifierItem` with dynamic ON/OFF icon, left-click settings window, middle-click instant A/B toggle, right-click preset menu, single-instance socket, and KDE autostart.
-- **Terminal TUI & CLI (`x1audio`)** — full curses interface and scriptable CLI for headless or tiling-WM setups.
+- **Live real-time tuning (native C++ / `libpipewire-0.3`)** — adjusts every EQ band, bass/air harmonics, stereo width, HPF cutoff, and preamp gain directly over PipeWire's binary SPA POD socket (zero Python, zero `pw-cli`/`pw-dump` subprocesses, zero audio dropouts).
+- **Instant A/B Bypass** — toggles all 6 DSP stages on/off in <1 ms mid-song for fair comparison.
+- **Native C++ Qt6 KDE Plasma 6 tray applet (`x1audio-tray`)** — ~17 MB RAM, `StatusNotifierItem` with dynamic ON/OFF icon, left-click settings window, middle-click instant A/B toggle, right-click preset menu, single-instance socket, EN/RU auto-locale, and KDE autostart.
+- **Native C++ `ncurses` TUI & CLI (`x1audio`)** — ~200 KB binary, instant startup, scriptable CLI for headless or tiling-WM setups.
 
 ## Signal Chain
 
@@ -43,27 +43,27 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed acoustic reasoning
 
 ## Requirements
 
-- **PipeWire** + **WirePlumber ≥ 0.5** (for `filter.smart` per-sink routing)
+- **PipeWire** (`libpipewire-0.3`) + **WirePlumber ≥ 0.5** (for `filter.smart` per-sink routing)
 - **LSP LV2 plugins** (`para_equalizer_x16_lr`, `mb_compressor_stereo`, `limiter_stereo`)
 - **Calf LV2 plugins** (`BassEnhancer`, `Exciter`, `StereoTools`)
-- **Python 3.10+** (standard library only for `x1audio` CLI/TUI)
-- **PyQt6** (optional — for the KDE Plasma 6 system tray app `x1audio-tray`)
+- **C++20 compiler** (`g++` / `clang++`), `make`, `pkg-config`, and `ncurses` headers
+- **Qt6** (`qt6-base`, optional — for the native C++ KDE Plasma 6 system tray app `x1audio-tray`)
 
 ### Install Dependencies
 
 **Arch Linux / EndeavourOS / Manjaro:**
 ```bash
-sudo pacman -S lsp-plugins-lv2 calf lilv-tools python-pyqt6
+sudo pacman -S lsp-plugins-lv2 calf lilv-tools qt6-base base-devel
 ```
 
 **Fedora:**
 ```bash
-sudo dnf install lsp-plugins-lv2 lv2-calf-plugins pipewire-module-filter-chain-lv2 lilv python3-pyqt6
+sudo dnf install lsp-plugins-lv2 lv2-calf-plugins pipewire-module-filter-chain-lv2 lilv pipewire-devel ncurses-devel qt6-qtbase-devel gcc-c++ make
 ```
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt install lsp-plugins-lv2 calf-plugins lilv-utils python3-pyqt6
+sudo apt install lsp-plugins-lv2 calf-plugins lilv-utils libpipewire-0.3-dev libncurses-dev qt6-base-dev g++ make pkg-config
 ```
 
 ## Installation

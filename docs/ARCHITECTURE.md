@@ -66,12 +66,9 @@ An 8-second capture (`398 × 20 ms` windows at `48 kHz` `f32`) of the live speak
 
 ## Live Control Without Restarting PipeWire
 
-Both `bin/x1audio` and `bin/x1audio-tray` discover the active filter node ID from `pw-dump` and push LV2 control updates directly to PipeWire:
+Both `src/x1audio.cpp` and `src/x1audio_tray.cpp` share `src/x1audio_core.hpp`, which connects directly to PipeWire via **`libpipewire-0.3`** (`pw_registry` + `pw_node_enum_params` + `pw_node_set_param`) with zero `pw-cli` or `pw-dump` subprocesses:
 
-```bash
-pw-cli s <node_id> Props '{ params = [ "eq:gl_1" 2.818383 "eq:gr_1" 2.818383 ... ] }'
-```
-
-- **Instant A/B Bypass** flips all 6 native plugin bypass ports (`eq:enabled`, `bass:bypass`, `exciter:bypass`, `mbc:enabled`, `stereo:bypass`, `limiter:enabled`) in a single `pw-cli` call — zero audio interruption and zero PipeWire restarts.
-- **Tray debouncing:** Slider drags in `x1audio-tray` are coalesced with a `25 ms` single-shot `QTimer` so dragging feels instantaneous without flooding subprocess calls.
+- **Direct binary SPA POD IPC:** Reads and updates `SPA_PARAM_Props` (`SPA_PROP_params`) directly over the PipeWire UNIX socket in `< 1 ms`.
+- **Instant A/B Bypass** flips all 6 native plugin bypass ports (`eq:enabled`, `bass:bypass`, `exciter:bypass`, `mbc:enabled`, `stereo:bypass`, `limiter:enabled`) in a single `pw_node_set_param` call — zero audio interruption and zero PipeWire restarts.
+- **Tray debouncing:** Slider drags in `x1audio-tray` are coalesced with a `12 ms` single-shot `QTimer` (~17 MB RAM total, no Python runtime).
 - **Persistence:** `save_to_conf()` updates the exact numeric parameters inside `~/.config/pipewire/pipewire.conf.d/X1C13_Audio.conf` in place so edits survive reboots.

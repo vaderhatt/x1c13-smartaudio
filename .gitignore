@@ -1,3 +1,7 @@
+# Build outputs
+build/
+*.o
+
 # Python
 __pycache__/
 *.py[cod]

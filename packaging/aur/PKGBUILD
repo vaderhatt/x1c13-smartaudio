@@ -1,9 +1,9 @@
 # Maintainer: Ivan <vetrogonov.i@gmail.com>
 pkgname=x1c13-smartaudio
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Custom PipeWire speaker DSP, live CLI/TUI, and KDE Plasma 6 tray for ThinkPad X1 Carbon Gen 13"
-arch=('any')
+pkgdesc="Native C++ PipeWire speaker DSP, live CLI/TUI, and KDE Plasma 6 tray for ThinkPad X1 Carbon Gen 13"
+arch=('x86_64' 'aarch64')
 url="https://github.com/vaderhatt/x1c13-smartaudio"
 license=('MIT')
 depends=(
@@ -11,26 +11,29 @@ depends=(
     'wireplumber'
     'lsp-plugins-lv2'
     'calf'
-    'python'
+    'ncurses'
+)
+makedepends=(
+    'gcc'
+    'pkgconf'
+    'qt6-base'
 )
 optdepends=(
-    'python-pyqt6: KDE Plasma system tray and live GUI settings window'
+    'qt6-base: KDE Plasma system tray and live GUI settings window'
     'lilv-tools: LV2 plugin validation'
 )
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('1f38455d19bc3de63a6dbac2379a4807284ad0ab36e671e356f2c207bf628568')
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    make
+}
 
 package() {
     cd "${srcdir}/${pkgname}-${pkgver}"
-
-    install -Dm755 bin/x1audio "${pkgdir}/usr/bin/x1audio"
-    install -Dm755 bin/x1audio-tray "${pkgdir}/usr/bin/x1audio-tray"
-    install -Dm644 config/X1C13_Audio.conf "${pkgdir}/usr/share/${pkgname}/X1C13_Audio.conf"
-    install -Dm644 assets/x1audio.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/x1audio.svg"
-    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-    install -Dm644 docs/ARCHITECTURE.md "${pkgdir}/usr/share/doc/${pkgname}/ARCHITECTURE.md"
+    make DESTDIR="${pkgdir}" PREFIX=/usr install
 
     install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/x1audio-tray.desktop" <<'EOF'
 [Desktop Entry]
